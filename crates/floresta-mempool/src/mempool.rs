@@ -4,10 +4,6 @@
 //! our transactions every 1 hour.
 //! Once our transaction is included in a block, we remove it from the mempool.
 
-use core::error::Error;
-use core::fmt;
-use core::fmt::Display;
-use core::fmt::Formatter;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -24,8 +20,9 @@ use bitcoin::Transaction;
 use bitcoin::TxMerkleNode;
 use bitcoin::Txid;
 use floresta_chain::pruned_utreexo::consensus::Consensus;
-use floresta_chain::BlockchainError;
 use tracing::debug;
+
+use crate::MempoolError;
 
 /// A short transaction id that we use to identify transactions in the mempool.
 ///
@@ -69,43 +66,6 @@ pub struct Mempool {
     /// A hasher that we use to compute the short transaction ids.
     hasher: ahash::RandomState,
 }
-
-#[derive(Debug)]
-/// An error returned when we try to add a transaction to the mempool.
-pub enum AcceptToMempoolError {
-    /// Memory usage is too high.
-    MemoryUsageTooHigh,
-
-    /// The transaction is conflicting with another transaction in the mempool.
-    ConflictingTransaction,
-
-    /// This transaction has duplicated inputs
-    DuplicatedInputs,
-
-    /// A validation error happened while consensus checking a transaction
-    // TODO(davidson): we might want to make an error type specific for consensus,
-    // instead of reusing BlockchainError.
-    Consensus(BlockchainError),
-}
-
-impl Display for AcceptToMempoolError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), fmt::Error> {
-        match self {
-            AcceptToMempoolError::MemoryUsageTooHigh => write!(f, "we are running out of memory"),
-            AcceptToMempoolError::ConflictingTransaction => {
-                write!(f, "we have another transaction that spends the same input")
-            }
-            AcceptToMempoolError::DuplicatedInputs => {
-                write!(f, "this transaction has duplicated inputs")
-            }
-            AcceptToMempoolError::Consensus(e) => {
-                write!(f, "the transaction failed consensus validation: {e}")
-            }
-        }
-    }
-}
-
-impl Error for AcceptToMempoolError {}
 
 impl Mempool {
     /// Creates a new mempool with a given maximum size
@@ -248,7 +208,7 @@ impl Mempool {
     }
 
     /// Checks if the transaction doesn't have conflicting inputs or spends the same input twice.
-    fn check_for_conflicts(&self, transaction: &Transaction) -> Result<(), AcceptToMempoolError> {
+    fn check_for_conflicts(&self, transaction: &Transaction) -> Result<(), MempoolError> {
         // check for duplicate inputs
         let inputs = transaction
             .input
@@ -257,17 +217,37 @@ impl Mempool {
             .collect::<BTreeSet<_>>();
 
         if inputs.len() != transaction.input.len() {
-            return Err(AcceptToMempoolError::DuplicatedInputs);
+            return Err(MempoolError::DuplicatedInputs);
         }
 
         // Check this transaction doesn't conflict with another transaction in the mempool
         // TODO(davidson): RBF
         for input in transaction.input.iter() {
             if self.is_already_spent(&input.previous_output) {
-                return Err(AcceptToMempoolError::ConflictingTransaction);
+                return Err(MempoolError::ConflictingTransaction);
             }
         }
 
+        Ok(())
+    }
+
+    fn check_fee_rate(&self, _transaction: &Transaction) -> Result<(), MempoolError> {
+        // TODO implementation
+        Ok(())
+    }
+
+    fn check_weight(&self, _transaction: &Transaction) -> Result<(), MempoolError> {
+        // TODO implementation
+        Ok(())
+    }
+
+    fn check_standardness(&self, _transaction: &Transaction) -> Result<(), MempoolError> {
+        // TODO implementation
+        Ok(())
+    }
+
+    fn check_script_sig_size(&self, _transaction: &Transaction) -> Result<(), MempoolError> {
+        // TODO implementation
         Ok(())
     }
 
@@ -288,7 +268,7 @@ impl Mempool {
     pub fn accept_to_mempool(
         &mut self,
         transaction: Transaction,
-    ) -> Result<(), AcceptToMempoolError> {
+    ) -> Result<(), MempoolError> {
         debug!(
             "Accepting {} to mempool {:?}",
             transaction.compute_txid(),
@@ -298,22 +278,28 @@ impl Mempool {
         // Make sure our mempool has space
         let tx_size = transaction.total_size();
         if self.mempool_size + tx_size > self.max_mempool_size {
-            return Err(AcceptToMempoolError::MemoryUsageTooHigh);
+            return Err(MempoolError::MemoryUsageTooHigh);
         }
 
         let short_txid = self.hasher.hash_one(transaction.compute_txid());
 
         // Checks if we don't have this tx already
         if self.transactions.contains_key(&short_txid) {
-            return Ok(());
+            return Err(MempoolError::AlreadyKnown);
         }
 
         // Perform context-free consensus checks
         Consensus::check_transaction_context_free(&transaction)
-            .map_err(AcceptToMempoolError::Consensus)?;
+            .map_err(|e| MempoolError::Consensus(e))?;
 
         // Make sure transaction won't conflict with other mempool transaction
         self.check_for_conflicts(&transaction)?;
+
+        // Relay policy checks
+        self.check_weight(&transaction)?;
+        self.check_script_sig_size(&transaction)?;
+        self.check_standardness(&transaction)?;
+        self.check_fee_rate(&transaction)?;
 
         // List dependants for this transaction
         let depends = self.find_mempool_depends(&transaction);
@@ -391,7 +377,7 @@ mod tests {
     use rand::SeedableRng;
 
     use super::Mempool;
-    use crate::mempool::AcceptToMempoolError;
+    use crate::MempoolError;
 
     /// builds a list of transactions in a pseudo-random way
     ///
@@ -465,6 +451,33 @@ mod tests {
         transactions
     }
 
+    fn minimal_tx(inputs: Vec<OutPoint>) -> Transaction {
+        Transaction {
+            version: Version::ONE,
+            lock_time: absolute::LockTime::from_consensus(0),
+            input: inputs
+                .into_iter()
+                .map(|previous_output| bitcoin::TxIn {
+                    previous_output,
+                    script_sig: bitcoin::ScriptBuf::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                })
+                .collect(),
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(1_000),
+                script_pubkey: bitcoin::ScriptBuf::new(),
+            }],
+        }
+    }
+
+    fn dummy_outpoint(n: u32) -> OutPoint {
+        OutPoint {
+            txid: Txid::all_zeros(),
+            vout: n,
+        }
+    }
+
     #[test]
     fn test_random() {
         // just sanity check for build_transactions
@@ -505,7 +518,7 @@ mod tests {
         for tx in transactions {
             match mempool.accept_to_mempool(tx) {
                 Ok(_) => {}
-                Err(AcceptToMempoolError::DuplicatedInputs) => {
+                Err(MempoolError::DuplicatedInputs) => {
                     did_conflict = true;
                 }
 
@@ -655,5 +668,82 @@ mod tests {
             "mempool_size was {} before consume_block and it is {} after but it should be 0",
             size_before_consume, mempool.mempool_size
         );
+    }
+
+    #[test]
+    fn test_error_memory_usage_too_high() {
+        let mut mempool = Mempool::new(1);
+        let tx = minimal_tx(vec![dummy_outpoint(0)]);
+        assert_eq!(
+            mempool.accept_to_mempool(tx),
+            Err(MempoolError::MemoryUsageTooHigh)
+        );
+    }
+
+    #[test]
+    fn test_error_already_known() {
+        let mut mempool = Mempool::new(10_000_000);
+        let tx = minimal_tx(vec![dummy_outpoint(0)]);
+        mempool.accept_to_mempool(tx.clone()).expect("first insert should succeed");
+        assert_eq!(
+            mempool.accept_to_mempool(tx),
+            Err(MempoolError::AlreadyKnown)
+        );
+    }
+
+    #[test]
+    fn test_error_duplicated_inputs() {
+        let mut mempool = Mempool::new(10_000_000);
+        let op = dummy_outpoint(0);
+        let tx = minimal_tx(vec![op, op]);
+        assert_eq!(
+            mempool.accept_to_mempool(tx),
+            Err(MempoolError::DuplicatedInputs)
+        );
+    }
+
+    #[test]
+    fn test_error_conflicting_transaction() {
+        let mut mempool = Mempool::new(10_000_000);
+        let tx1 = minimal_tx(vec![dummy_outpoint(9)]);
+        mempool.accept_to_mempool(tx1.clone()).expect("tx1 should be accepted");
+
+        let op_from_tx1 = OutPoint { txid: tx1.compute_txid(), vout: 0 };
+        let tx2a = minimal_tx(vec![op_from_tx1]);
+        mempool.accept_to_mempool(tx2a).expect("tx2a should be accepted");
+
+        let tx2b = minimal_tx(vec![op_from_tx1]);
+        assert_eq!(
+            mempool.accept_to_mempool(tx2b),
+            Err(MempoolError::ConflictingTransaction)
+        );
+    }
+
+    #[test]
+    fn test_stub_fee_too_low() {
+        let mut mempool = Mempool::new(10_000_000);
+        let tx = minimal_tx(vec![dummy_outpoint(1)]);
+        assert!(mempool.accept_to_mempool(tx).is_ok());
+    }
+
+    #[test]
+    fn test_stub_exceeds_max_weight() {
+        let mut mempool = Mempool::new(10_000_000);
+        let tx = minimal_tx(vec![dummy_outpoint(2)]);
+        assert!(mempool.accept_to_mempool(tx).is_ok());
+    }
+
+    #[test]
+    fn test_stub_non_standard() {
+        let mut mempool = Mempool::new(10_000_000);
+        let tx = minimal_tx(vec![dummy_outpoint(3)]);
+        assert!(mempool.accept_to_mempool(tx).is_ok());
+    }
+
+    #[test]
+    fn test_stub_exceeds_script_sig_size() {
+        let mut mempool = Mempool::new(10_000_000);
+        let tx = minimal_tx(vec![dummy_outpoint(4)]);
+        assert!(mempool.accept_to_mempool(tx).is_ok());
     }
 }
